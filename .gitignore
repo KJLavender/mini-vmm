@@ -1,0 +1,12 @@
+build/
+# local static busybox (GPL binary, not redistributed)
+vendor/
+
+# planning docs stay local
+PLAN.md
+PLANS.md
+plan.md
+PLAN-*.md
+*-plan.md
+*_plan.md
+plans/

@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+echo
+echo "mini-vmm: busybox initramfs up, kernel $(uname -r)"
+echo "mini-vmm: type 'reboot -f' to exit the VM"
+
+# cttyhack gives the shell a real controlling tty so Ctrl-C works.
+exec setsid cttyhack sh
