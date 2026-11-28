@@ -1,0 +1,103 @@
+# 四個 VMM 怎麼存 virtqueue 狀態
+
+把 QEMU、Cloud Hypervisor、Firecracker 和 mini-vmm 放在一起比：存 virtio 裝置時，queue 的狀態存了什麼、存幾份、ring index 怎麼處理。
+Cloud Hypervisor 的部分有實際跑過；QEMU 和 Firecracker 是讀原始碼。
+
+| 版本 | 怎麼看的 |
+|---|---|
+| QEMU | `master`（2026-11 抓的 `hw/virtio/virtio.c`），只讀程式碼 |
+| Cloud Hypervisor | v55.0，在本機編譯並實際 snapshot / restore |
+| Firecracker | `main` 的 `src/vmm/src/devices/virtio/persist.rs`，只讀程式碼 |
+| mini-vmm | 本 repo |
+
+## 對照表
+
+| | QEMU | Cloud Hypervisor | Firecracker | mini-vmm v1 / v2 |
+|---|---|---|---|---|
+| 存哪些 queue | 主區段：裝置有的 queue（遇到 `vring.num == 0` 就停）；`virtio/virtqueues` subsection：**固定 1024 個** | 裝置有的全部 queue，不管 guest 有沒有啟用 | 裝置有的全部 queue | 只存 guest 啟用的（`QueueReady == 1`） |
+| 每個 queue 的欄位 | 主區段：`num`、desc 位址、`last_avail_idx`；subsection：avail、used 位址 | `max_size`、`size`、`ready`、desc / avail / used 位址 | `max_size`、`size`、`ready`、三個位址、`next_avail`、`next_used`、`num_added` | v1：`num`、`ready`、三個位址、`last_avail_idx`、`used_idx`；v2：`num` 和三個位址 |
+| ring index | 存 `last_avail_idx`；`used_idx`、`shadow_avail_idx` 載入時從 guest 記憶體讀，`inuse` = 兩者相減 | **完全不存**；載入時 `next_avail` = `next_used` = guest 記憶體裡的 `used->idx` | 全部存，載入時直接設回去 | v1 存；v2 不存，載入時從 `used->idx` 重建 |
+| 有沒有 drain | 不一定：`inuse` 可以不是 0，有些裝置會另外存還沒做完的 request | 有：virtio-blk 的 `pause()` 先 `wait_for_active_requests()` | （沒有細看） | 一定是：request 在 QueueNotify 時同步做完 |
+| 格式 | 二進位 VMState | JSON，而且每個元件的狀態先轉成 JSON 字串再包進外層 JSON | 二進位 | 二進位 TLV |
+| 每個 queue 大約 | subsection 每個 16 bytes × 1024 = **16 KB 固定** | 約 105 bytes（JSON） | — | v1 33 bytes、v2 28 bytes |
+
+幾個要注意的地方：
+
+- **QEMU 的「固定存 1024 個」是真的**：`vmstate_virtio_virtqueues` 用 `VMSTATE_STRUCT_VARRAY_POINTER_KNOWN(vq, ..., VIRTIO_QUEUE_MAX, ...)`，只要裝置 offer `VIRTIO_F_VERSION_1` 就會存。
+  每筆只有 avail 和 used 兩個位址，所以實際固定是 16 KB。另一個同樣固定 1024 個的 `virtio/ringsize` subsection，現在的 `needed()` 永遠回 false，已經不會存了。
+  mini-vmm 的 v0（31778 bytes）是「QEMU 風格」，每筆放了更多欄位，比 QEMU 實際的大。
+- **Cloud Hypervisor 跟 mini-vmm v2 的想法一樣**：不存 ring index，靠「暫停前先把 request 做完」讓 `next_avail` 等於 `used->idx`。差別在於 Cloud Hypervisor 的 virtio-blk 是非同步的，所以 pause 時要主動等；mini-vmm 的是同步的，暫停時自然就清空了。
+- **Cloud Hypervisor 存了沒啟用的 queue**：開 4 顆 vCPU、`num_queues=4`，guest 用 `virtio_blk.num_request_queues=1` 只啟用 1 個，`state.json` 裡還是 4 筆（1 筆 `ready:true`）。
+  預設附帶的 virtio-rng 因為 guest 沒有載入 driver，它唯一的 queue 也是 `ready:false` 但照樣存。
+  不過 Cloud Hypervisor 規定 virtio-blk 的 `num_queues` 不能超過 vCPU 數（`Queue count (16) must not exceed boot vCPUs (4)`），所以浪費的量本來就小，不像 QEMU 固定 1024。
+
+## Cloud Hypervisor 的 state.json 裡有什麼
+
+4 vCPU、256 MiB、一顆 4 queue 的 virtio-blk，`state.json` 共 89659 bytes：
+
+| 元件 | 在檔案裡 (bytes) |
+|---|---|
+| 每顆 vCPU（cpu-manager/0..3） | 約 18,300 × 4 |
+| 最上層（VM 本身） | 6048 |
+| memory-manager | 1436 |
+| device-manager | 1385 |
+| virtio-blk 的 PCI 設定空間 | 863 |
+| **virtio-blk 的 transport 狀態（含 4 個 queue）** | **619** |
+| virtio-blk 裝置本身（路徑、features、config） | 600 |
+| 其他（MSI-X、IOAPIC、CMOS、serial、rng …） | 其餘 |
+
+- vCPU 狀態佔了 82%。同樣的資料在 mini-vmm 的二進位格式裡每顆約 8 KB，JSON 約是兩倍多。
+- 因為「JSON 字串包 JSON」，引號都要跳脫，每個元件在檔案裡大約比本身大 10%（例如 vCPU 0：16706 → 18282 bytes）。
+- virtio-blk 的 queue 狀態只有幾百 bytes，在整份狀態裡不到 1%。
+
+## snapshot / restore 時間
+
+2 vCPU，snapshot 寫到 WSL2 的 ext4 磁碟。每組只跑一次，寫檔時間受 WSL2 的 I/O 影響很大。
+
+| VMM | RAM (MiB) | snapshot 總時間 (ms) | 收集狀態 + 序列化 (ms) | 寫檔 (ms) | 狀態檔大小 (bytes) | restore copy (ms) | restore ondemand (ms) | restore copyonwrite (ms) |
+|---|---|---|---|---|---|---|---|---|
+| Cloud Hypervisor | 256 | 149 | 3.46 | 145.5 | 53091 | 287 | 51 | 47 |
+| mini-vmm | 256 | 697 | 0.80 | 696.1 | 18228 | – | – | 3.4 |
+| Cloud Hypervisor | 1024 | 2699 | 0.56 | 2698.4 | 53077 | 1586 | 39 | 38 |
+| mini-vmm | 1024 | 1670 | 1.00 | 1668.8 | 18228 | – | – | 3.4 |
+| Cloud Hypervisor | 2048 | 2003 | 0.37 | 2002.6 | 53078 | 3805 | 41 | 34 |
+| mini-vmm | 2048 | 3592 | 0.70 | 3590.9 | 18228 | – | – | 3.3 |
+
+- Cloud Hypervisor 的「收集狀態 + 序列化」是 log 裡 `snapshotting` 到 `snapshotted` 兩個事件的間隔；mini-vmm 是總時間減掉寫記憶體的時間。
+- **兩邊都超過 99% 的時間在寫記憶體檔**。JSON 對整份 snapshot 的時間幾乎沒有影響。
+- restore：Cloud Hypervisor 預設的 `copy` 會先把整份記憶體讀進來，時間跟著 RAM 變大；`ondemand`（userfaultfd）和 `copyonwrite`（`MAP_PRIVATE` 對應檔案）都固定在 35～50 ms。
+  mini-vmm 用的就是 copyonwrite 的做法。兩邊量的終點不一樣：Cloud Hypervisor 是從啟動程序到 API 回報 `Running`（每 10 ms 查一次），mini-vmm 是程序內從讀檔到狀態全部設好，所以 3 ms 和 40 ms 不能直接比。
+- Cloud Hypervisor 只有在 guest 記憶體是檔案備份的共享記憶體（`shared=on`）時，才會用 `SEEK_HOLE` 寫稀疏檔；預設的匿名記憶體跟 mini-vmm 一樣整份寫出。
+
+## 高頻 checkpoint
+
+256 MiB、2 vCPU，snapshot 寫到 tmpfs（最好的情況）：
+
+| 做法 | guest 每次停多久 |
+|---|---|
+| Cloud Hypervisor 連續 20 次 pause → snapshot → resume | 平均 128 ms（118～174） |
+| mini-vmm 連續 10 次 Ctrl-A c（完整 snapshot 後繼續） | 平均 174 ms（135～465） |
+| mini-vmm 迷你版 Remus（只送 dirty page，見 [remus.md](remus.md)） | 平均 0.2～0.5 ms |
+
+- 用 snapshot API 做 checkpoint，每次都要寫出整份記憶體，256 MiB 時一秒最多大約 8 次，離 Remus 的 25～50 ms 間隔差很遠。瓶頸是記憶體，不是裝置狀態的序列化。
+- 要做到幾十毫秒一次，一定要只送 dirty page。Cloud Hypervisor 的 live migration 有 dirty page 追蹤，但 snapshot API 沒有增量模式。
+- 等記憶體只送 dirty page 之後，裝置狀態的比重才會變大。這時候 QEMU 固定 16 KB 的 virtqueue subsection，在 Remus 20 ms 一輪、每輪約 185 KB 的傳送量裡大約佔 9%（用 [remus.md](remus.md) 的數字估算，不是實測）。
+
+## 其他觀察
+
+- Cloud Hypervisor restore 後 guest 印出 `random: crng reseeded due to virtual machine fork`：它的 VMGenID 裝置會通知 guest「你被複製了」，guest 因此重新產生亂數種子。mini-vmm 沒有這個裝置，同一份 snapshot 還原多次，guest 的亂數狀態會一樣（〈Restoring Uniqueness in MicroVM Snapshots〉講的就是這個問題）。
+- v53 加入了 offloaded snapshot/restore daemon（把 snapshot 交給外部程序做），v55 加入了 `memory_restore_mode=copyonwrite`。這次沒有測 offload daemon，它要求 guest 記憶體用共享記憶體。
+
+## 怎麼重跑
+
+需要自己編好 Cloud Hypervisor（`cargo build --release`，預設路徑 `~/src/cloud-hypervisor/target/release`，可用 `CH_DIR` 改），並先 `make all initramfs disk`。
+
+```bash
+tools/cloud-hypervisor/snapshot-restore.sh 4 256 4        # snapshot → kill → restore，檢查計數器和檔案 md5
+KEEP=1 tools/cloud-hypervisor/snapshot-restore.sh 4 256 4 virtio_blk.num_request_queues=1   # guest 只用 1 個 queue，保留 snapshot
+python3 tools/cloud-hypervisor/state-json.py /tmp/ch-snap-n4-m256/state.json        # 拆解 state.json
+tools/cloud-hypervisor/timing.sh                          # 上面的時間表
+tools/cloud-hypervisor/checkpoint-loop.sh 20              # 連續 snapshot
+```
+
+Cloud Hypervisor 的 serial 用 `--serial tty` 時不會讀 pipe 進來的輸入，所以腳本改用 `--serial socket=`，再用 `serial-console.py` 接上去打字。

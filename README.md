@@ -80,6 +80,16 @@ Details, the field-by-field reasoning and the full tables are in [docs/snapshot-
 
 `tools/m5-experiment.sh` reruns the snapshot table.
 
+### Compared with QEMU, Cloud Hypervisor and Firecracker
+
+[docs/vmm-comparison.md](docs/vmm-comparison.md) puts the four side by side. In short:
+
+- QEMU really does save a fixed 1,024 queues: every virtio 1.x device writes 1,024 pairs of ring addresses (16 KB), whether or not the queues exist.
+- Cloud Hypervisor (v55.0, built and run here) saves every queue the device has, including ones the guest never turned on, but caps the virtio-blk queue count at the vCPU count. Like mini-vmm's v2, it does not save the ring indices: it waits for in-flight disk requests to finish when pausing, then rebuilds the indices from guest memory on restore.
+- In both Cloud Hypervisor and mini-vmm, more than 99% of snapshot time is writing guest memory; collecting and serializing all device and CPU state takes under 4 ms, JSON included. Saving the full VM 8 times a second is about the limit, which is why Remus-style checkpoints only send changed pages.
+
+`tools/cloud-hypervisor/` has the scripts used for those runs.
+
 ## Code layout
 
 | File | What it does |

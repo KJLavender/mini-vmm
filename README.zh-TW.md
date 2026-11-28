@@ -80,6 +80,16 @@ virtio 磁碟的 queue 狀態有三種存法（n = guest 啟用的 queue 數）�
 
 `tools/m5-experiment.sh` 可以重跑 snapshot 那張表。
 
+### 跟 QEMU、Cloud Hypervisor、Firecracker 比
+
+[docs/vmm-comparison.md](docs/vmm-comparison.md) 把四個放在一起比。簡單講：
+
+- QEMU 確實固定存 1,024 個 queue：每個 virtio 1.x 裝置都會寫出 1,024 組 ring 位址（16 KB），不管那些 queue 存不存在。
+- Cloud Hypervisor（v55.0，在這台機器上編譯並實際跑過）會存裝置所有的 queue，包括 guest 從來沒啟用的，但它規定 virtio-blk 的 queue 數不能超過 vCPU 數。它跟 mini-vmm 的 v2 一樣不存 ring index：暫停時先等磁碟 request 做完，還原時再從 guest 記憶體重建。
+- 不管 Cloud Hypervisor 還是 mini-vmm，snapshot 超過 99% 的時間都在寫記憶體；收集並序列化所有裝置和 CPU 的狀態不到 4 ms，JSON 也包含在內。整台 VM 完整存一次，一秒最多大約 8 次，所以 Remus 這類 checkpoint 只送有改過的頁面。
+
+這些實驗用的腳本在 `tools/cloud-hypervisor/`。
+
 ## 程式結構
 
 | 檔案 | 做什麼 |
