@@ -322,6 +322,69 @@ static bool write_file(const char *path, const void *p, size_t n)
 	return true;
 }
 
+static bool pwrite_all(int fd, const uint8_t *p, size_t n, off_t off)
+{
+	while (n) {
+		ssize_t w = pwrite(fd, p, n, off);
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			return false;
+		p += w;
+		n -= w;
+		off += w;
+	}
+	return true;
+}
+
+static bool page_is_zero(const uint8_t *p)
+{
+	const uint64_t *w = (const uint64_t *)p;
+	for (size_t i = 0; i < GUEST_PAGE_SIZE / 8; i++)
+		if (w[i])
+			return false;
+	return true;
+}
+
+/*
+ * Guest RAM, with all-zero pages left as holes in the file. Most of a fresh guest's RAM
+ * was never touched; reading it maps the kernel's shared zero page, so the check is cheap.
+ * Restore needs no change: holes read back as zeros.
+ */
+static bool write_mem_sparse(const char *path, const uint8_t *mem, size_t size, size_t *written)
+{
+	const size_t max_run = 64u << 20;
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0 || ftruncate(fd, size) < 0) {
+		fprintf(stderr, "mini-vmm: %s: %s\n", path, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return false;
+	}
+
+	size_t start = 0, len = 0;
+	*written = 0;
+	for (size_t off = 0; off < size; off += GUEST_PAGE_SIZE) {
+		bool zero = page_is_zero(mem + off);
+		if (!zero) {
+			if (!len)
+				start = off;
+			len += GUEST_PAGE_SIZE;
+		}
+		if (len && (zero || len >= max_run || off + GUEST_PAGE_SIZE >= size)) {
+			if (!pwrite_all(fd, mem + start, len, start)) {
+				fprintf(stderr, "mini-vmm: %s: %s\n", path, strerror(errno));
+				close(fd);
+				return false;
+			}
+			*written += len;
+			len = 0;
+		}
+	}
+	close(fd);
+	return true;
+}
+
 static double time_device_save(struct virtio_dev *d, enum vq_format fmt, bool json, size_t *bytes)
 {
 	struct sbuf b = { 0 };
@@ -428,7 +491,8 @@ bool snapshot_save(const char *dir, const struct vm_config *cfg, struct vm *vm,
 
 	double tm = now_ms();
 	snprintf(path, sizeof(path), "%s/mem.bin", dir);
-	if (!write_file(path, vm->mem, vm->mem_size))
+	size_t mem_written;
+	if (!write_mem_sparse(path, vm->mem, vm->mem_size, &mem_written))
 		return false;
 	double mem_ms = now_ms() - tm;
 
@@ -437,11 +501,11 @@ bool snapshot_save(const char *dir, const struct vm_config *cfg, struct vm *vm,
 		"STAT op=save fmt=%s vcpus=%d queues=%d/%d event_idx=%d "
 		"dev_bytes=%zu dev_ns=%.0f json_bytes=%zu json_ns=%.0f "
 		"vcpu_bytes=%zu vm_bytes=%zu serial_bytes=%zu vmstate_bytes=%zu "
-		"mem_bytes=%llu mem_ms=%.1f total_ms=%.1f\r\n",
+		"mem_bytes=%llu mem_written=%zu mem_ms=%.1f total_ms=%.1f\r\n",
 		dir, vq_format_name(fmt), vq_format_name(fmt), vm->nr_vcpus,
 		blk ? virtio_enabled_queues(&blk->dev) : 0, blk ? blk->dev.nqueues : 0,
 		cfg->event_idx, dev_bytes, dev_ns, json_bytes, json_ns, vcpu_bytes, vm_bytes,
-		serial_bytes, b.len, (unsigned long long)vm->mem_size, mem_ms,
+		serial_bytes, b.len, (unsigned long long)vm->mem_size, mem_written, mem_ms,
 		now_ms() - t0 - timing_ms);
 	free(b.p);
 	return true;

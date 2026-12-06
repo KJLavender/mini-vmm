@@ -86,7 +86,41 @@ Cloud Hypervisor 的部分有實際跑過；QEMU 和 Firecracker 是讀原始碼
 ## 其他觀察
 
 - Cloud Hypervisor restore 後 guest 印出 `random: crng reseeded due to virtual machine fork`：它的 VMGenID 裝置會通知 guest「你被複製了」，guest 因此重新產生亂數種子。mini-vmm 沒有這個裝置，同一份 snapshot 還原多次，guest 的亂數狀態會一樣（〈Restoring Uniqueness in MicroVM Snapshots〉講的就是這個問題）。
-- v53 加入了 offloaded snapshot/restore daemon（把 snapshot 交給外部程序做），v55 加入了 `memory_restore_mode=copyonwrite`。這次沒有測 offload daemon，它要求 guest 記憶體用共享記憶體。
+- v55 加入了 `memory_restore_mode=copyonwrite`，做法跟 mini-vmm 的 restore 一樣。
+
+## offload snapshot daemon（v53 起）
+
+offload 的意思是：Cloud Hypervisor 不自己寫檔，而是透過 live migration 的協定把 snapshot 交給另一個程序（`offload_daemon`）。
+記憶體不經過 socket 複製，而是用 `SCM_RIGHTS` 把每個記憶體區段的 memfd 直接交給 daemon，所以 guest 記憶體必須是 `shared=on`。
+
+256 MiB、2 vCPU、記憶體 `shared=on`，各做 5 次，寫到 tmpfs：
+
+| 做法 | guest 停多久（平均，最小～最大） | 說明 |
+|---|---|---|
+| A. 一般 file snapshot | 71 ms（53～125） | `shared=on` 時用 `SEEK_HOLE` 跳過沒用過的頁面：`memory-ranges` 帳面 256M，實際只寫了 95M |
+| B. offload 到 daemon（`memory_mode=memfds,preserve_source=on`） | 75 ms（62～121） | 要等 `migration-finished` 事件才能 resume；daemon 在 80 ms 時寫完 |
+| 參考：一般 file snapshot，匿名記憶體（上一節） | 128 ms | 沒有 `shared=on`，整份寫出 |
+
+從 daemon 還原：
+
+| 模式 | 到 `Running` | guest 有沒有繼續跑 |
+|---|---|---|
+| copy | 84 ms | 有（計數器 54 → 69） |
+| `--ondemand`（userfaultfd，daemon 按需供應頁面） | 35 ms | 有（計數器 52 → 66） |
+
+- **offload 在同一台機器上不會比較快**：要保留來源 VM 繼續跑，就得等 daemon 把記憶體存好才能 resume，否則存下來的記憶體會被 guest 改掉。guest 停的時間跟直接寫檔差不多。
+  它的價值在於 snapshot 的去處可以自己決定（加密、壓縮、直接送到物件儲存），而不是速度。
+- **真正讓 snapshot 變快的是 `shared=on` 帶來的稀疏寫入**：guest 只碰過 95M，就只寫 95M。
+  mini-vmm 之後也改成這樣：寫 `mem.bin` 時跳過全零的頁面，留成檔案空洞（guest 沒碰過的匿名記憶體讀起來是共用的零頁，檢查很便宜）。
+  1 GiB、2 vCPU 的 guest，各跑兩次：
+
+  | mini-vmm 寫記憶體 | 寫到 ext4 | 寫到 tmpfs | 實際寫出 |
+  |---|---|---|---|
+  | 改之前（整份寫出） | 1288～1337 ms | 891 ms（另一次 8763 ms，當時記憶體吃緊） | 1.0 G |
+  | 改之後（跳過零頁） | 240～331 ms | 223～236 ms | 94～96 M |
+
+  上面「snapshot / restore 時間」表格裡 mini-vmm 的數字是改之前量的。
+- 還原時 `--ondemand` 跟前面的 `memory_restore_mode=ondemand` 一樣，固定幾十毫秒，跟記憶體大小無關。
 
 ## 怎麼重跑
 
@@ -98,6 +132,7 @@ KEEP=1 tools/cloud-hypervisor/snapshot-restore.sh 4 256 4 virtio_blk.num_request
 python3 tools/cloud-hypervisor/state-json.py /tmp/ch-snap-n4-m256/state.json        # 拆解 state.json
 tools/cloud-hypervisor/timing.sh                          # 上面的時間表
 tools/cloud-hypervisor/checkpoint-loop.sh 20              # 連續 snapshot
+tools/cloud-hypervisor/offload.sh 256 5                   # offload daemon 和 file snapshot 比較
 ```
 
 Cloud Hypervisor 的 serial 用 `--serial tty` 時不會讀 pipe 進來的輸入，所以腳本改用 `--serial socket=`，再用 `serial-console.py` 接上去打字。

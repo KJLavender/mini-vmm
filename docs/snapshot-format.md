@@ -17,7 +17,7 @@ console 按鍵：Ctrl-A s 存檔後結束、Ctrl-A c 存檔後繼續、Ctrl-A d 
 
 | 檔案 | 內容 |
 |---|---|
-| `mem.bin` | guest RAM 原封不動寫出。還原時用 `mmap(MAP_PRIVATE)` 對應，用到哪一頁才讀哪一頁，guest 寫入不會改到檔案 |
+| `mem.bin` | guest RAM，檔案大小等於 RAM，但全零的頁面不寫、留成檔案空洞（1 GiB 的新開機 guest 實際只寫約 95 MB）。還原時用 `mmap(MAP_PRIVATE)` 對應，用到哪一頁才讀哪一頁，guest 寫入不會改到檔案 |
 | `vmstate.bin` | 8 bytes magic `MVMMSNP1`、版本、virtqueue 格式，接著是一串 `[id][instance][length][payload]` 區段 |
 
 `vmstate.bin` 的區段：
@@ -107,7 +107,7 @@ virtio-blk offer 16 個 queue，Linux driver 會用 `min(16, vCPU 數)` 個，�
 - v2 比 v1 每個 queue 少 5 bytes、header 少 20 bytes，時間差不多。真正大的差距在 v0 → v1。
 - JSON 存的是 v1 的內容，大小約 4～5 倍，序列化時間約 15～35 倍。
 - 放在整份 snapshot 裡看：4 vCPU 時 `vmstate.bin` 是 34510 bytes，其中 vCPU 狀態佔 32384 bytes（每顆 8096），v1 的裝置狀態只有 168 bytes；換成 v0 的話，裝置狀態幾乎跟全部 vCPU 狀態一樣大。
-- 整份 snapshot 的時間主要花在寫出 256 MiB 的 `mem.bin`（約 0.2～1.5 秒，看 WSL2 的 I/O 狀況）。還原只要 2～6 ms，因為記憶體是 lazy 載入。
+- 整份 snapshot 的時間主要花在寫出 256 MiB 的 `mem.bin`（量這張表時是整份寫出，約 0.2～1.5 秒，看 WSL2 的 I/O 狀況；後來改成跳過全零頁面，見 [vmm-comparison.md](vmm-comparison.md)）。還原只要 2～6 ms，因為記憶體是 lazy 載入。
   高頻 checkpoint（Remus）只送 dirty page，記憶體那塊會變小，裝置狀態的比重就變大，這時 v0 和 v1 的差距才真正有感。
 
 ## 已知限制
