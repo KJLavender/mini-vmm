@@ -122,6 +122,33 @@ offload 的意思是：Cloud Hypervisor 不自己寫檔，而是透過 live migr
   上面「snapshot / restore 時間」表格裡 mini-vmm 的數字是改之前量的。
 - 還原時 `--ondemand` 跟前面的 `memory_restore_mode=ondemand` 一樣，固定幾十毫秒，跟記憶體大小無關。
 
+## delta snapshot（PR #9115，還沒合併）
+
+上游 issue [#8645](https://github.com/cloud-hypervisor/cloud-hypervisor/issues/8645) 在討論「只存改過的記憶體」的 snapshot，
+[PR #9115](https://github.com/cloud-hypervisor/cloud-hypervisor/pull/9115) 先做了一種：VM 用 `memory_restore_mode=copyonwrite` 從某份 snapshot（以下叫 base）還原後，
+`snapshot --mode delta` 只寫出還原後被 guest 改過的頁面，存成 `memory-ranges-delta`。
+它怎麼知道哪些頁被改過：copy-on-write 還原是把 base 的記憶體檔 `MAP_PRIVATE` 映射進來，guest 一寫，該頁就變成私有的複本；
+PR 讀 `/proc/self/pagemap`，把「不再指向檔案」的頁面挑出來。所以不需要 KVM dirty log，也不用事先開追蹤。
+還原時把 base 的 `memory-ranges` 連結進 delta 的目錄，CH 先映射 base，再把 delta 的頁面蓋上去。
+
+測法（`tools/cloud-hypervisor/delta-snapshot.sh`，PR 的 commit `185e0f2`，512 MiB、2 vCPU，寫到 tmpfs）：
+從 base 還原，在 guest 的 tmpfs 裡用 `dd` 寫 N MiB 亂數（等於弄髒 N MiB 記憶體），然後同一台 VM 先做 delta、再做 full snapshot，比較 guest 停多久。
+最後用 base + delta 還原，檢查 guest 裡那個檔案的 md5 跟 snapshot 前一樣，背景計數器也還在往上跳。三輪：
+
+| guest 弄髒 | delta：guest 停 | delta 檔大小 | full：guest 停 | full 記憶體檔 | 從 base + delta 還原到 `Running` | md5 一致、guest 繼續跑 |
+|---|---|---|---|---|---|---|
+| 0 MiB | 14～16 ms | 3.1～3.2M | 316～791 ms | 512M | 27～30 ms | 三輪都是 |
+| 16 MiB | 21～59 ms | 21M | 320～2099 ms | 512M | 34～48 ms | 三輪都是 |
+| 64 MiB | 42～79 ms | 70～71M | 306～848 ms | 512M | 66～111 ms | 三輪都是 |
+
+- guest 停的時間跟改過多少記憶體成正比，跟 VM 有多大無關。full snapshot 要把 512M 整份寫出（copy-on-write 還原出來的記憶體不是 `shared=on`，沒有前面那種稀疏寫入），時間又受 tmpfs 寫入速度影響，起伏很大。
+- 什麼都沒做也有 3M：guest kernel 和背景的計數器迴圈本身就會改到一些頁面。
+- **delta 是相對 base 的累積差異，不是相對上一份 delta**：從 delta1（弄髒 32 MiB，檔案 38M）還原，什麼都不做馬上再做 delta2，delta2 一樣是 38M。
+  因為還原時蓋上去的頁面本身就是私有複本。好處是還原永遠只要 base + 最新一份 delta；壞處是 delta 會越存越大，直到等於「從 base 以來改過的全部頁面」。
+  這跟 mini-vmm 的 Remus（只送上一輪之後的 dirty page）不同，比較像「一個 base 配很多個分身」的用法。
+- delta2 還原後 md5 一致；delta1 用 `memory_restore_mode=copy` 還原也正常。對 `copy` 還原出來的 VM 做 delta 會被拒絕（`The VM was not restored with memory_restore_mode=copyonwrite`），跟 PR 文件寫的一樣。
+- 還原到 `Running` 的時間跟 delta 大小有關（要把 delta 讀進來蓋上去），base 本身照樣是按需載入。
+
 ## 怎麼重跑
 
 需要自己編好 Cloud Hypervisor（`cargo build --release`，預設路徑 `~/src/cloud-hypervisor/target/release`，可用 `CH_DIR` 改），並先 `make all initramfs disk`。
@@ -133,6 +160,9 @@ python3 tools/cloud-hypervisor/state-json.py /tmp/ch-snap-n4-m256/state.json    
 tools/cloud-hypervisor/timing.sh                          # 上面的時間表
 tools/cloud-hypervisor/checkpoint-loop.sh 20              # 連續 snapshot
 tools/cloud-hypervisor/offload.sh 256 5                   # offload daemon 和 file snapshot 比較
+CH_DIR=~/src/ch-pr9115/target/release tools/cloud-hypervisor/delta-snapshot.sh 512 "0 16 64"   # PR #9115 的 delta snapshot
 ```
+
+PR #9115 要另外編：`git fetch origin pull/9115/head:pr9115 && git worktree add ~/src/ch-pr9115 pr9115 && cd ~/src/ch-pr9115 && cargo build --release`。
 
 Cloud Hypervisor 的 serial 用 `--serial tty` 時不會讀 pipe 進來的輸入，所以腳本改用 `--serial socket=`，再用 `serial-console.py` 接上去打字。

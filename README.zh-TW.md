@@ -87,6 +87,7 @@ virtio 磁碟的 queue 狀態有三種存法（n = guest 啟用的 queue 數）�
 - QEMU 確實固定存 1,024 個 queue：每個 virtio 1.x 裝置都會寫出 1,024 組 ring 位址（16 KB），不管那些 queue 存不存在。
 - Cloud Hypervisor（v55.0，在這台機器上編譯並實際跑過）會存裝置所有的 queue，包括 guest 從來沒啟用的，但它規定 virtio-blk 的 queue 數不能超過 vCPU 數。它跟 mini-vmm 的 v2 一樣不存 ring index：暫停時先等磁碟 request 做完，還原時再從 guest 記憶體重建。
 - 不管 Cloud Hypervisor 還是 mini-vmm，snapshot 超過 99% 的時間都在寫記憶體；收集並序列化所有裝置和 CPU 的狀態不到 4 ms，JSON 也包含在內。整台 VM 完整存一次，一秒最多大約 8 次，所以 Remus 這類 checkpoint 只送有改過的頁面。
+- Cloud Hypervisor 有一個還沒合併的 PR（#9115）加了 delta snapshot：用 copy-on-write 還原之後，只寫出 guest 改過的頁面。512 MiB 的 guest 停 14～79 ms，full snapshot 要 306～2099 ms；用 base + delta 還原後，檔案內容一樣。每份 delta 都是相對 base 的全部改動，不是相對上一份 delta。
 
 這些實驗用的腳本在 `tools/cloud-hypervisor/`。
 
