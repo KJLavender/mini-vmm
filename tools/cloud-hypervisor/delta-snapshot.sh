@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test Cloud Hypervisor delta snapshots (PR #9115, `snapshot --mode delta`).
+# Test Cloud Hypervisor delta snapshots (`snapshot --mode delta`, PR #9115, merged after v55.0).
 #
 # 1. boot, take a full "base" snapshot
 # 2. for each N: restore base with memory_restore_mode=copyonwrite, dirty N MiB of
@@ -8,7 +8,7 @@
 # 3. link base/memory-ranges into the delta, restore it, and check the guest file's
 #    md5 and that the guest keeps running
 #
-# usage: CH_DIR=~/src/ch-pr9115/target/release tools/cloud-hypervisor/delta-snapshot.sh [mem MiB] [N list]
+# usage: CH_DIR=~/src/ch-main/target/release tools/cloud-hypervisor/delta-snapshot.sh [mem MiB] [N list]
 set -u
 S=$(cd "$(dirname "$0")" && pwd)
 CH=${CH_DIR:-$HOME/src/cloud-hypervisor/target/release}

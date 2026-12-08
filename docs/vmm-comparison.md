@@ -122,7 +122,7 @@ offload 的意思是：Cloud Hypervisor 不自己寫檔，而是透過 live migr
   上面「snapshot / restore 時間」表格裡 mini-vmm 的數字是改之前量的。
 - 還原時 `--ondemand` 跟前面的 `memory_restore_mode=ondemand` 一樣，固定幾十毫秒，跟記憶體大小無關。
 
-## delta snapshot（PR #9115，還沒合併）
+## delta snapshot（PR #9115，2026-12-07 合併進 main）
 
 上游 issue [#8645](https://github.com/cloud-hypervisor/cloud-hypervisor/issues/8645) 在討論「只存改過的記憶體」的 snapshot，
 [PR #9115](https://github.com/cloud-hypervisor/cloud-hypervisor/pull/9115) 先做了一種：VM 用 `memory_restore_mode=copyonwrite` 從某份 snapshot（以下叫 base）還原後，
@@ -130,6 +130,7 @@ offload 的意思是：Cloud Hypervisor 不自己寫檔，而是透過 live migr
 它怎麼知道哪些頁被改過：copy-on-write 還原是把 base 的記憶體檔 `MAP_PRIVATE` 映射進來，guest 一寫，該頁就變成私有的複本；
 PR 讀 `/proc/self/pagemap`，把「不再指向檔案」的頁面挑出來。所以不需要 KVM dirty log，也不用事先開追蹤。
 還原時把 base 的 `memory-ranges` 連結進 delta 的目錄，CH 先映射 base，再把 delta 的頁面蓋上去。
+這個 PR 在 2026-12-07 合併進 main（merge commit `2fd5890`），當時最新的正式版是 v55.0，所以要等 v55.0 之後的版本才會有。
 
 測法（`tools/cloud-hypervisor/delta-snapshot.sh`，PR 的 commit `185e0f2`，512 MiB、2 vCPU，寫到 tmpfs）：
 從 base 還原，在 guest 的 tmpfs 裡用 `dd` 寫 N MiB 亂數（等於弄髒 N MiB 記憶體），然後同一台 VM 先做 delta、再做 full snapshot，比較 guest 停多久。
@@ -140,6 +141,9 @@ PR 讀 `/proc/self/pagemap`，把「不再指向檔案」的頁面挑出來。�
 | 0 MiB | 14～16 ms | 3.1～3.2M | 316～791 ms | 512M | 27～30 ms | 三輪都是 |
 | 16 MiB | 21～59 ms | 21M | 320～2099 ms | 512M | 34～48 ms | 三輪都是 |
 | 64 MiB | 42～79 ms | 70～71M | 306～848 ms | 512M | 66～111 ms | 三輪都是 |
+
+合併前作者 rebase 過一次（commit `24ec47f`，各 commit 內容沒變）。用 rebase 後的版本再跑一輪：delta 停 18／31／76 ms、檔案 3.2M／21M／70M、還原 37～73 ms、md5 都一致，跟上表一樣；
+full snapshot 那輪是 1162～3636 ms，又是 tmpfs 寫入慢的時候。
 
 - guest 停的時間跟改過多少記憶體成正比，跟 VM 有多大無關。full snapshot 要把 512M 整份寫出（copy-on-write 還原出來的記憶體不是 `shared=on`，沒有前面那種稀疏寫入），時間又受 tmpfs 寫入速度影響，起伏很大。
 - 什麼都沒做也有 3M：guest kernel 和背景的計數器迴圈本身就會改到一些頁面。
@@ -160,9 +164,9 @@ python3 tools/cloud-hypervisor/state-json.py /tmp/ch-snap-n4-m256/state.json    
 tools/cloud-hypervisor/timing.sh                          # 上面的時間表
 tools/cloud-hypervisor/checkpoint-loop.sh 20              # 連續 snapshot
 tools/cloud-hypervisor/offload.sh 256 5                   # offload daemon 和 file snapshot 比較
-CH_DIR=~/src/ch-pr9115/target/release tools/cloud-hypervisor/delta-snapshot.sh 512 "0 16 64"   # PR #9115 的 delta snapshot
+CH_DIR=~/src/ch-main/target/release tools/cloud-hypervisor/delta-snapshot.sh 512 "0 16 64"   # delta snapshot
 ```
 
-PR #9115 要另外編：`git fetch origin pull/9115/head:pr9115 && git worktree add ~/src/ch-pr9115 pr9115 && cd ~/src/ch-pr9115 && cargo build --release`。
+delta snapshot 要用 2026-12-07 之後的 main 或 v55.0 之後的版本編，例如：`git fetch origin main && git worktree add ~/src/ch-main origin/main && cd ~/src/ch-main && cargo build --release`。
 
 Cloud Hypervisor 的 serial 用 `--serial tty` 時不會讀 pipe 進來的輸入，所以腳本改用 `--serial socket=`，再用 `serial-console.py` 接上去打字。
